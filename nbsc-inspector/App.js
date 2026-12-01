@@ -37,6 +37,7 @@ import {
   removeQueuedRepair,
   saveDashboardCopy,
   watchQueue,
+  waitingCount,
   watchRepairQueue,
   watchSignal
 } from './lib/offline'
@@ -501,8 +502,16 @@ function RootApp() {
     goToScreen(account ? homeFor(account.role) : 'login')
   }
 
-  function handleLogout() {
-    confirmAction('Log out', 'Sign out of this account on this phone?', 'Log out', async () => {
+  async function handleLogout() {
+    // Work still waiting for signal stays on the phone, tagged with this
+    // account, and is sent the next time this person signs in here.
+    const waiting = await waitingCount()
+    const message = waiting
+      ? `Sign out of this account on this phone?\n\n${waiting} item${waiting === 1 ? ' is' : 's are'} still waiting for signal. ${
+          waiting === 1 ? 'It stays' : 'They stay'
+        } on this phone and ${waiting === 1 ? 'is' : 'are'} sent the next time you sign in here.`
+      : 'Sign out of this account on this phone?'
+    confirmAction('Log out', message, 'Log out', async () => {
       await unregisterPush(pushTokenRef.current)
       pushTokenRef.current = null
       await signOut()
