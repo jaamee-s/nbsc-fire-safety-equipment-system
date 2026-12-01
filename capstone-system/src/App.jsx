@@ -77,6 +77,9 @@ const STATUS_OPTIONS = [
   'no_longer_in_service'
 ]
 
+// Statuses that mean the unit needs work (inspectors see these "On hold").
+const PROBLEM_STATUSES = ['defective', 'for_repair', 'for_replacement']
+
 const PRIORITY_ORDER = { critical: 1, high: 2, medium: 3, low: 4 }
 
 // Decision support on Equipment cards: a unit that is functional again after
@@ -1546,7 +1549,10 @@ function Dashboard({ profile, onLogout }) {
       qr_code: code,
       installation_date: form.installation_date || null,
       expiration_date: form.expiration_date || null,
-      current_status: form.current_status,
+      // A unit added from the storeroom is new, so it starts Functional
+      // (adviser: adding equipment = good as new). A problem found later is
+      // reported by an inspector, or set in Edit, which opens a repair task.
+      current_status: 'functional',
       description: form.description || null
     }
 
@@ -1650,18 +1656,57 @@ function Dashboard({ profile, onLogout }) {
       description: editForm.description || null
     }
 
+    const needsTask = needsRepairTask(id, editForm.current_status)
+    const problemNote = (editForm.problem_note || '').trim()
+    if (needsTask && !problemNote) {
+      setEditError('Write what is wrong with this unit, so the technician knows what to fix.')
+      setEditSaving(false)
+      return
+    }
+
     const { error } = await supabase.from('equipment').update(payload).eq('id', id)
 
     if (error) {
       console.error('Error updating equipment:', error)
       setEditError(error.message)
-    } else {
-      setEditingId(null)
-      setEditForm({})
-      getEquipment()
+      setEditSaving(false)
+      return
     }
 
+    // Defective / For repair / Needs new unit set here (not reported by an
+    // inspector): open the repair task too, the same kind an inspection
+    // opens, so the unit isn't left "On hold" with nothing to assign.
+    if (needsTask) {
+      const { error: taskError } = await supabase.from('maintenance_actions').insert([
+        {
+          equipment_id: id,
+          action_type: editForm.current_status === 'for_replacement' ? 'replace' : 'repair',
+          description: `${problemNote} (marked by GSO)`,
+          priority: editForm.problem_priority || 'medium',
+          status: 'pending'
+        }
+      ])
+      if (taskError) {
+        console.error('Error opening repair task:', taskError)
+        setEditError(`Saved, but the repair task could not be opened: ${taskError.message}`)
+        setEditSaving(false)
+        getEquipment()
+        return
+      }
+      getMaintenanceActions()
+    }
+
+    setEditingId(null)
+    setEditForm({})
+    getEquipment()
     setEditSaving(false)
+  }
+
+  // A problem status with no open repair task for the unit: one must be
+  // opened, or no technician can ever be given the job.
+  function needsRepairTask(equipmentId, status) {
+    if (!PROBLEM_STATUSES.includes(status)) return false
+    return !maintenanceActions.some((a) => (a.equipment?.id || a.equipment_id) === equipmentId)
   }
 
   // Work outcome handler: either Resolved (success) or Unresolved (failed / cannot complete)
@@ -2161,6 +2206,10 @@ function Dashboard({ profile, onLogout }) {
       ...equipment.map((e) => e.equipment_type)
     ])
   ].filter(Boolean)
+
+  // Edit form: the "What is wrong?" fields show when the chosen status needs
+  // a repair task and the unit has none open yet.
+  const editNeedsRepairTask = editingId ? needsRepairTask(editingId, editForm.current_status) : false
 
   const sortedActions = [...maintenanceActions].sort((a, b) => {
     const pa = PRIORITY_ORDER[a.priority] || 5
@@ -3829,11 +3878,9 @@ function Dashboard({ profile, onLogout }) {
 
               <div>
                 <label className="field-label">Status</label>
-                <select name="current_status" value={form.current_status} onChange={handleChange}>
-                  {STATUS_OPTIONS.map((status) => (
-                    <option key={status} value={status}>{STATUS_LABELS[status]}</option>
-                  ))}
-                </select>
+                <p className="field-note">
+                  <span className="status-badge active">✓ Functional</span> New units start as Functional (good as new).
+                </p>
               </div>
 
               <div>
@@ -4025,6 +4072,27 @@ function Dashboard({ profile, onLogout }) {
                       ))}
                     </select>
                   </div>
+                  {editNeedsRepairTask && (
+                    <div className="edit-repair-task">
+                      <p className="field-note">
+                        A repair task is opened for this unit, so it shows in Priority Actions and you can assign a
+                        technician.
+                      </p>
+                      <label className="field-label">What is wrong? (required)</label>
+                      <input
+                        name="problem_note"
+                        value={editForm.problem_note || ''}
+                        onChange={handleEditChange}
+                        placeholder="e.g. No sound when tested"
+                      />
+                      <label className="field-label">Priority</label>
+                      <select name="problem_priority" value={editForm.problem_priority || 'medium'} onChange={handleEditChange}>
+                        {['critical', 'high', 'medium', 'low'].map((p) => (
+                          <option key={p} value={p}>{p.charAt(0).toUpperCase() + p.slice(1)}</option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
                   <div>
                     <label className="field-label">Description</label>
                     <textarea name="description" value={editForm.description} onChange={handleEditChange} />
