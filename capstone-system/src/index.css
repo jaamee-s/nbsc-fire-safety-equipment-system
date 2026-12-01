@@ -2312,8 +2312,10 @@ input::-ms-clear {
 /* Compliance ring */
 .dash-ring {
   flex-direction: row;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 18px;
+  justify-content: center;
+  gap: 14px 18px;
 }
 
 .dash-ring svg {
@@ -2333,10 +2335,13 @@ input::-ms-clear {
   font-family: inherit;
 }
 
+/* When the card is narrow the text drops under the ring instead of being
+   squeezed beside it. */
 .dash-ring-text {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  flex: 1 1 170px;
   min-width: 0;
 }
 
@@ -2724,11 +2729,20 @@ input::-ms-clear {
   box-shadow: 0 0 0 4px var(--blue-light);
 }
 
+/* On a narrow tile the "3 to check" pill moves under the name instead of
+   sticking out past the tile's edge. */
 .campus-tile-top {
   display: flex;
+  flex-wrap: wrap;
   justify-content: space-between;
   align-items: flex-start;
-  gap: 8px;
+  gap: 6px 8px;
+  min-width: 0;
+}
+
+.campus-tile-top strong {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .campus-tile-sub {

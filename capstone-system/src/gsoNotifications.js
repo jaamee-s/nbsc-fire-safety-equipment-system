@@ -7,6 +7,8 @@
      playNotificationSound     the short "ding" played on a new notification
    ===================================================================== */
 
+import { todayYmd } from './staffDates'
+
 const TYPE_LABELS = {
   fire_extinguisher: 'Fire Extinguisher',
   fire_alarm: 'Fire Alarm',
@@ -196,6 +198,7 @@ export function buildGsoNotifications({
   // Unavailable dates sent by inspectors / technicians from the app
   // (migration 012). Only ones that are still current or coming up.
   // leaves: [{ id, start_date, end_date, reason, created_at, name, role }]
+  const today = todayYmd()
   leaves.forEach((l) => {
     const when =
       l.end_date !== l.start_date
@@ -205,7 +208,11 @@ export function buildGsoNotifications({
     list.push({
       id: `leave-${l.id}`,
       tone: 'blue',
-      title: `${l.name} will be unavailable`,
+      // A leave that has already started reads as "is on leave", not "will be".
+      title:
+        l.start_date <= today
+          ? `${l.name} is on leave until ${formatDateOnly(l.end_date)}`
+          : `${l.name} will be unavailable`,
       detail: `${roleLabel} · ${when}${l.reason ? ` · ${l.reason}` : ''}`,
       next:
         l.role === 'technician'
