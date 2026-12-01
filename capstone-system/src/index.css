@@ -378,6 +378,28 @@ h1, h2, h3 {
   display: block;
 }
 
+.field-note {
+  margin: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 0.85rem;
+  color: var(--text-muted);
+}
+
+/* Edit equipment: the repair task opened with a problem status */
+.edit-repair-task {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-left: 4px solid var(--amber);
+  border-radius: 10px;
+  background: var(--card);
+}
+
 input, select, textarea {
   width: 100%;
   padding: 10px 12px;
