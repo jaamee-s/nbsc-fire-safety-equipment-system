@@ -16,9 +16,54 @@ import { supabase } from './supabase'
 const EQUIPMENT_KEY = 'firescan-offline-equipment'
 const QUEUE_KEY = 'firescan-offline-queue'
 
+// "No signal" errors, in every wording the phone gives: React Native's
+// "Network request failed", Android's "fetch failed: java.net.
+// UnknownHostException: Unable to resolve host ... No address associated with
+// hostname", connection resets / refusals and timeouts.
+const NETWORK_PATTERN =
+  /network request failed|failed to fetch|fetch failed|network ?error|timed out|timeout|no connection|unable to resolve host|unknownhost|no address associated|enotfound|econnrefused|econnreset|econnaborted|socket|connection (refused|reset|abort|closed)|unreachable|no internet/i
+
+export function isNetworkMessage(message) {
+  return NETWORK_PATTERN.test(message || '')
+}
+
 export function isNetworkError(err) {
-  const message = err?.message || String(err || '')
-  return /network request failed|failed to fetch|network error|timed out|no connection/i.test(message)
+  return isNetworkMessage(err?.message || String(err || ''))
+}
+
+/* ------------------------------ Signed-in account ----------------------------- */
+
+const ACCOUNT_KEY = 'firescan-offline-account'
+
+// Remembers who is signed in (id, name, role), so opening the app without
+// signal keeps them signed in instead of showing the login screen.
+export async function rememberAccount(account) {
+  try {
+    if (account) await AsyncStorage.setItem(ACCOUNT_KEY, JSON.stringify(account))
+    else await AsyncStorage.removeItem(ACCOUNT_KEY)
+  } catch {
+    // Nothing to do: the next sign-in saves it again.
+  }
+}
+
+// The remembered account, but only while this phone still holds that
+// person's login (the auth library keeps it under a key ending in
+// "-auth-token"). userId, when known, must match too.
+export async function rememberedAccount(userId = null) {
+  try {
+    const raw = await AsyncStorage.getItem(ACCOUNT_KEY)
+    if (!raw) return null
+    const account = JSON.parse(raw)
+    if (userId && account.id !== userId) return null
+    const keys = await AsyncStorage.getAllKeys()
+    const tokenKey = keys.find((k) => k.endsWith('-auth-token'))
+    if (!tokenKey) return null
+    const token = await AsyncStorage.getItem(tokenKey)
+    if (!token || !token.includes(account.id)) return null
+    return account
+  } catch {
+    return null
+  }
 }
 
 /* ------------------------------ Equipment copy ----------------------------- */

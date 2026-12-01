@@ -1,5 +1,13 @@
 import { supabase } from './supabase'
-import { findInEquipmentCopy, isNetworkError, queueInspection, sendQueue } from './offline'
+import {
+  findInEquipmentCopy,
+  isNetworkError,
+  isNetworkMessage,
+  queueInspection,
+  rememberAccount,
+  rememberedAccount,
+  sendQueue
+} from './offline'
 
 // These MUST match the database check constraints exactly — lowercase with
 // underscores. A mismatch is rejected by Postgres, not caught by the UI.
@@ -122,9 +130,6 @@ export const OTHER_FINDING = '__other__'
 
 const NO_CONNECTION = 'No connection. Check your signal and try again.'
 
-function isNetworkMessage(message) {
-  return /network request failed|failed to fetch|network error|timed out/i.test(message || '')
-}
 
 function toError(prefix, err) {
   const message = err?.message || String(err)
@@ -180,27 +185,38 @@ export async function signIn(login, password) {
     }
     throw toError('Sign-in failed: ', result.error)
   }
-  return loadAccount(result.data.user.id)
+  const account = await loadAccount(result.data.user.id)
+  await rememberAccount(account)
+  return account
 }
 
 // Returns the signed-in account, or null when nobody is signed in.
+// Without signal it returns the account remembered on this phone (only
+// while the phone still holds that person's login), so the app opens signed
+// in; the server checks it again when the signal is back.
 export async function restoreSession() {
   let result
   try {
     result = await supabase.auth.getSession()
   } catch (err) {
-    return null
+    return isNetworkError(err) ? rememberedAccount() : null
   }
   const user = result?.data?.session?.user
-  if (!user) return null
+  if (!user) {
+    // An expired login can't be renewed without signal: keep the person in.
+    return result?.error && isNetworkError(result.error) ? rememberedAccount() : null
+  }
   try {
-    return await loadAccount(user.id)
+    const account = await loadAccount(user.id)
+    await rememberAccount(account)
+    return account
   } catch (err) {
-    return null
+    return isNetworkError(err) ? rememberedAccount(user.id) : null
   }
 }
 
 export async function signOut() {
+  await rememberAccount(null)
   try {
     await supabase.auth.signOut()
   } catch (err) {
