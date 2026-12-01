@@ -1,12 +1,17 @@
 import { supabase } from './supabase'
 import {
   findInEquipmentCopy,
+  forgetDashboardCopies,
   isNetworkError,
+  hasSignal,
   isNetworkMessage,
+  noteNoSignal,
   queueInspection,
+  queueRepairUpdate,
   rememberAccount,
   rememberedAccount,
-  sendQueue
+  sendQueue,
+  sendRepairQueue
 } from './offline'
 
 // These MUST match the database check constraints exactly — lowercase with
@@ -133,7 +138,17 @@ const NO_CONNECTION = 'No connection. Check your signal and try again.'
 
 function toError(prefix, err) {
   const message = err?.message || String(err)
-  return new Error(isNetworkMessage(message) ? NO_CONNECTION : `${prefix}${message}`)
+  if (isNetworkMessage(message)) {
+    noteNoSignal()
+    return new Error(NO_CONNECTION)
+  }
+  return new Error(`${prefix}${message}`)
+}
+
+// Fails at once with "No connection" when the server can't be reached
+// (offline.js hasSignal), instead of waiting minutes on retries.
+async function requireSignal() {
+  if (!(await hasSignal())) throw new Error(NO_CONNECTION)
 }
 
 // ---------------------------------------------------------------------------
@@ -174,6 +189,7 @@ export async function signIn(login, password) {
 
   let result
   try {
+    await requireSignal()
     result = await supabase.auth.signInWithPassword({ email: cleanEmail, password })
   } catch (err) {
     throw toError('Sign-in failed: ', err)
@@ -197,6 +213,7 @@ export async function signIn(login, password) {
 export async function restoreSession() {
   let result
   try {
+    await requireSignal()
     result = await supabase.auth.getSession()
   } catch (err) {
     return isNetworkError(err) ? rememberedAccount() : null
@@ -217,6 +234,7 @@ export async function restoreSession() {
 
 export async function signOut() {
   await rememberAccount(null)
+  await forgetDashboardCopies()
   try {
     await supabase.auth.signOut()
   } catch (err) {
@@ -243,6 +261,7 @@ export async function findEquipmentByQrCode(scannedValue) {
 
   let result
   try {
+    await requireSignal()
     result = await supabase.rpc('lookup_equipment', { p_code: code })
   } catch (err) {
     if (isNetworkError(err)) return offlineLookup(code)
@@ -348,6 +367,7 @@ async function submitInspectionNow({
 
   let result
   try {
+    await requireSignal()
     const base = {
       p_equipment_id: equipmentId,
       p_condition_status: conditionStatus,
@@ -386,6 +406,7 @@ async function submitInspectionNow({
 export async function getInspectorDashboard() {
   let result
   try {
+    await requireSignal()
     result = await supabase.rpc('get_inspector_dashboard')
   } catch (err) {
     throw toError('Could not load dashboard: ', err)
@@ -397,6 +418,7 @@ export async function getInspectorDashboard() {
 export async function getTechnicianDashboard() {
   let result
   try {
+    await requireSignal()
     result = await supabase.rpc('get_technician_dashboard')
   } catch (err) {
     throw toError('Could not load your jobs: ', err)
@@ -411,6 +433,7 @@ export async function getTechnicianDashboard() {
 export async function getMyStats() {
   let result
   try {
+    await requireSignal()
     result = await supabase.rpc('get_my_stats')
   } catch (err) {
     throw toError('Could not load your numbers: ', err)
@@ -425,6 +448,7 @@ export async function getMyStats() {
 export async function getMyInspectionAssignments() {
   let result
   try {
+    await requireSignal()
     result = await supabase.rpc('get_my_inspection_assignments')
   } catch (err) {
     throw toError('Could not load your job orders: ', err)
@@ -439,6 +463,7 @@ export async function getMyInspectionAssignments() {
 export async function getEquipmentOverview() {
   let result
   try {
+    await requireSignal()
     result = await supabase.rpc('get_equipment_overview')
   } catch (err) {
     throw toError('Could not load the equipment overview: ', err)
@@ -453,6 +478,7 @@ export async function getEquipmentOverview() {
 export async function getMyUnavailableDates() {
   let result
   try {
+    await requireSignal()
     result = await supabase
       .from('staff_unavailability')
       .select('id, start_date, end_date, reason')
@@ -470,6 +496,7 @@ export async function getMyUnavailableDates() {
 export async function addUnavailableDates(profileId, startDate, endDate, reason) {
   let result
   try {
+    await requireSignal()
     result = await supabase.from('staff_unavailability').insert([
       {
         profile_id: profileId,
@@ -487,6 +514,7 @@ export async function addUnavailableDates(profileId, startDate, endDate, reason)
 export async function removeUnavailableDates(id) {
   let result
   try {
+    await requireSignal()
     result = await supabase.from('staff_unavailability').delete().eq('id', id)
   } catch (err) {
     throw toError('Could not remove those dates: ', err)
@@ -506,6 +534,7 @@ export async function setMyAvailability(available, reason) {
   if (!available && reason) args.p_reason = reason
   let result
   try {
+    await requireSignal()
     result = await supabase.rpc('set_my_availability', args)
     if (result.error && args.p_reason && /set_my_availability|schema cache|function/i.test(result.error.message || '')) {
       result = await supabase.rpc('set_my_availability', { p_available: !!available })
@@ -520,6 +549,7 @@ export async function setMyAvailability(available, reason) {
 // The reason saved with my current Unavailable status, or null.
 export async function getMyAvailabilityReason() {
   try {
+    if (!(await hasSignal())) return null
     const { data: auth } = await supabase.auth.getUser()
     const id = auth?.user?.id
     if (!id) return null
@@ -533,9 +563,31 @@ export async function getMyAvailabilityReason() {
 
 // Technician updates the repair status of an assigned job.
 // status: 'working' | 'repaired'. GSO verifies and records the final outcome.
-export async function updateRepairStatus(actionId, status, note) {
+// Without signal the update is kept on this phone and sent later
+// (offline.js); it then returns { success: true, queued: true }.
+// equipmentCode only labels it in the waiting list.
+export async function updateRepairStatus(actionId, status, note, equipmentCode = null) {
+  try {
+    return await updateRepairStatusNow({ actionId, status, note })
+  } catch (err) {
+    if (!isNetworkError(err)) throw err
+    await queueRepairUpdate(
+      { actionId, status, note },
+      `${equipmentCode || 'Job'} · ${status === 'repaired' ? 'Repaired' : 'Working on it'}`
+    )
+    return { success: true, queued: true }
+  }
+}
+
+// Sends the repair updates waiting on this phone. Returns how many were sent.
+export function sendWaitingRepairUpdates() {
+  return sendRepairQueue(updateRepairStatusNow)
+}
+
+async function updateRepairStatusNow({ actionId, status, note }) {
   let result
   try {
+    await requireSignal()
     result = await supabase.rpc('update_repair_status', {
       p_action_id: actionId,
       p_repair_status: status,

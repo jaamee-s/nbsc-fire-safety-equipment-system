@@ -2,6 +2,9 @@ import { Platform } from 'react-native'
 import Constants from 'expo-constants'
 import * as Notifications from 'expo-notifications'
 
+import AsyncStorage from '@react-native-async-storage/async-storage'
+
+import { hasSignal, isNetworkError } from './offline'
 import { supabase } from './supabase'
 
 // ---------------------------------------------------------------------------
@@ -44,6 +47,8 @@ async function ensureChannel() {
 // account. Returns the Expo push token, or null if push isn't available.
 export async function registerForPush() {
   if (Platform.OS === 'web') return null
+  // No signal: try again when it is back (App.js watches the signal).
+  if (!(await hasSignal())) return null
   try {
     // On Android 13+ the channel must exist before the permission prompt.
     await ensureChannel()
@@ -81,6 +86,7 @@ export async function registerForPush() {
 // the previous account's notifications.
 export async function unregisterPush(token) {
   if (!token) return
+  if (!(await hasSignal())) return
   try {
     await supabase.rpc('unregister_push_token', { p_token: token })
   } catch (err) {
@@ -127,15 +133,48 @@ export function onNotificationTap(onTap) {
 // The notification history (rows from the `notifications` table).
 // ---------------------------------------------------------------------------
 
+// Without signal: the list saved on this phone the last time (null if none),
+// so the bell still shows e.g. "New job order: FA-001".
 export async function getMyNotifications(limit = 30) {
-  const { data, error } = await supabase
-    .from('notifications')
-    .select('id, title, body, kind, action_id, created_at, read_at')
-    .order('created_at', { ascending: false })
-    .limit(limit)
+  if (!(await hasSignal())) return loadSavedNotifications()
+  let result
+  try {
+    result = await supabase
+      .from('notifications')
+      .select('id, title, body, kind, action_id, created_at, read_at')
+      .order('created_at', { ascending: false })
+      .limit(limit)
+  } catch (err) {
+    if (isNetworkError(err)) return loadSavedNotifications()
+    return []
+  }
+  const { data, error } = result
+  if (error && isNetworkError(error)) return loadSavedNotifications()
   // If the migration hasn't been run yet the table is missing — just show nothing.
   if (error) return []
+  saveNotifications(data || [])
   return data || []
+}
+
+// Kept under the dashboard copy's name, so signing out deletes it too
+// (offline.js forgetDashboardCopies).
+const SAVED_KEY = 'firescan-offline-dashboard-notifications'
+
+async function saveNotifications(rows) {
+  try {
+    await AsyncStorage.setItem(SAVED_KEY, JSON.stringify(rows))
+  } catch {
+    // Not saved: the live list still works.
+  }
+}
+
+async function loadSavedNotifications() {
+  try {
+    const raw = await AsyncStorage.getItem(SAVED_KEY)
+    return raw ? JSON.parse(raw) : null
+  } catch {
+    return null
+  }
 }
 
 // The equipment code a notification is about. The database writes every
@@ -159,6 +198,7 @@ export function equipmentCodeFromTitle(title) {
 
 export async function markNotificationsRead(ids) {
   if (!ids || ids.length === 0) return
+  if (!(await hasSignal())) return
   await supabase
     .from('notifications')
     .update({ read_at: new Date().toISOString() })
