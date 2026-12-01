@@ -1,3 +1,5 @@
+import AsyncStorage from '@react-native-async-storage/async-storage'
+
 import { supabase } from './supabase'
 import {
   findInEquipmentCopy,
@@ -10,6 +12,8 @@ import {
   queueRepairUpdate,
   rememberAccount,
   rememberedAccount,
+  saveValue,
+  savedValue,
   sendQueue,
   sendRepairQueue
 } from './offline'
@@ -235,10 +239,25 @@ export async function restoreSession() {
 export async function signOut() {
   await rememberAccount(null)
   await forgetDashboardCopies()
+  if (await hasSignal()) {
+    try {
+      await supabase.auth.signOut()
+    } catch (err) {
+      console.error('Sign-out failed:', err)
+    }
+  }
+  // Without signal the library gives up (after retrying) and keeps the login
+  // on the phone, so the person would be signed in again the next time the
+  // app opens. Remove it from the phone directly.
+  await forgetLoginOnPhone()
+}
+
+async function forgetLoginOnPhone() {
   try {
-    await supabase.auth.signOut()
-  } catch (err) {
-    console.error('Sign-out failed:', err)
+    const keys = (await AsyncStorage.getAllKeys()).filter((k) => /-auth-token(-code-verifier)?$/.test(k))
+    if (keys.length) await AsyncStorage.multiRemove(keys)
+  } catch {
+    // Nothing more to do.
   }
 }
 
@@ -302,13 +321,18 @@ async function offlineLookup(code) {
 // equipmentCode only labels it in the waiting list.
 export async function submitInspection(args) {
   validateInspection(args)
+  // The same time goes with the first try and, if that fails, with the copy
+  // kept on the phone: if the first try did reach the database (the answer
+  // was lost on weak signal), the sender finds it and does not send it twice.
+  const inspectedAt = new Date().toISOString()
   try {
-    await submitInspectionNow(args)
+    await submitInspectionNow({ ...args, inspectedAt })
     return { success: true }
   } catch (err) {
     if (!isNetworkError(err)) throw err
     await queueInspection(
       {
+        inspectedAt,
         equipmentId: args.equipmentId,
         conditionStatus: args.conditionStatus,
         findings: args.findings,
@@ -328,7 +352,28 @@ export async function submitInspection(args) {
 
 // Sends the inspections waiting on this phone. Returns how many were sent.
 export function sendWaitingInspections() {
-  return sendQueue(submitInspectionNow)
+  return sendQueue(async (args) => {
+    if (await alreadyRecorded(args)) return { success: true }
+    return submitInspectionNow(args)
+  })
+}
+
+// True when this exact inspection is already in the database: same unit and
+// same inspection time (the database keeps the phone's time, migration 026).
+async function alreadyRecorded({ equipmentId, inspectedAt }) {
+  if (!equipmentId || !inspectedAt) return false
+  await requireSignal()
+  const { data, error } = await supabase
+    .from('inspections')
+    .select('id')
+    .eq('equipment_id', equipmentId)
+    .eq('inspection_date', inspectedAt)
+    .limit(1)
+  if (error) {
+    if (isNetworkError(error)) throw toError('', error)
+    return false
+  }
+  return (data || []).length > 0
 }
 
 function validateInspection({ conditionStatus, findings }) {
@@ -484,13 +529,24 @@ export async function getMyUnavailableDates() {
       .select('id, start_date, end_date, reason')
       .order('start_date', { ascending: true })
   } catch (err) {
-    throw toError('Could not load your dates: ', err)
+    return savedOr(toError('Could not load your dates: ', err))
   }
   if (result.error) {
     if (/does not exist|schema cache/i.test(result.error.message)) return null
-    throw toError('Could not load your dates: ', result.error)
+    return savedOr(toError('Could not load your dates: ', result.error))
   }
+  saveValue('leave-dates', result.data || [])
   return result.data || []
+}
+
+// Without signal: my dates as saved on this phone, so the dashboard still
+// shows "On leave" offline. Other errors are passed on.
+async function savedOr(err) {
+  if (err.message === NO_CONNECTION) {
+    const saved = await savedValue('leave-dates')
+    if (saved) return saved
+  }
+  throw err
 }
 
 export async function addUnavailableDates(profileId, startDate, endDate, reason) {
@@ -549,15 +605,18 @@ export async function setMyAvailability(available, reason) {
 // The reason saved with my current Unavailable status, or null.
 export async function getMyAvailabilityReason() {
   try {
-    if (!(await hasSignal())) return null
+    // Without signal: the reason saved on this phone the last time.
+    if (!(await hasSignal())) return savedValue('availability-reason')
     const { data: auth } = await supabase.auth.getUser()
     const id = auth?.user?.id
     if (!id) return null
     const { data, error } = await supabase.from('profiles').select('availability_reason').eq('id', id).maybeSingle()
     if (error) return null
-    return data?.availability_reason || null
+    const reason = data?.availability_reason || null
+    saveValue('availability-reason', reason)
+    return reason
   } catch {
-    return null
+    return savedValue('availability-reason')
   }
 }
 
@@ -581,7 +640,31 @@ export async function updateRepairStatus(actionId, status, note, equipmentCode =
 
 // Sends the repair updates waiting on this phone. Returns how many were sent.
 export function sendWaitingRepairUpdates() {
-  return sendRepairQueue(updateRepairStatusNow)
+  return sendRepairQueue(async (args) => {
+    try {
+      return await updateRepairStatusNow(args)
+    } catch (err) {
+      // Refused because the job already moved on, maybe by this very update
+      // on an earlier try whose answer was lost: then it is done, not refused.
+      if (!isNetworkError(err) && (await alreadyApplied(args))) return { success: true }
+      throw err
+    }
+  })
+}
+
+// True when the job already has this status, or is already repaired.
+async function alreadyApplied({ actionId, status }) {
+  try {
+    const { data, error } = await supabase
+      .from('maintenance_actions')
+      .select('repair_status')
+      .eq('id', actionId)
+      .maybeSingle()
+    if (error || !data) return false
+    return data.repair_status === status || data.repair_status === 'repaired'
+  } catch {
+    return false
+  }
 }
 
 async function updateRepairStatusNow({ actionId, status, note }) {

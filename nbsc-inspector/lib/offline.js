@@ -108,9 +108,14 @@ export function watchSignal(fn) {
 
 const ACCOUNT_KEY = 'firescan-offline-account'
 
+// Who is signed in now. Everything put on a waiting list is tagged with it,
+// so it is only ever sent under the account that did the work.
+let currentOwner = null
+
 // Remembers who is signed in (id, name, role), so opening the app without
 // signal keeps them signed in instead of showing the login screen.
 export async function rememberAccount(account) {
+  currentOwner = account ? account.id : null
   try {
     if (account) await AsyncStorage.setItem(ACCOUNT_KEY, JSON.stringify(account))
     else await AsyncStorage.removeItem(ACCOUNT_KEY)
@@ -133,6 +138,7 @@ export async function rememberedAccount(userId = null) {
     if (!tokenKey) return null
     const token = await AsyncStorage.getItem(tokenKey)
     if (!token || !token.includes(account.id)) return null
+    currentOwner = account.id
     return account
   } catch {
     return null
@@ -144,6 +150,9 @@ export async function rememberedAccount(userId = null) {
 // Saves the equipment list on the phone. Quietly does nothing without signal.
 export async function refreshEquipmentCopy() {
   try {
+    // Checked first: on weak signal the request could otherwise hold up the
+    // inspector's own requests behind the sign-in renewal retries.
+    if (!(await hasSignal())) return false
     const { data, error } = await supabase
       .from('equipment')
       .select(
@@ -226,14 +235,31 @@ async function readQueue(key = QUEUE_KEY) {
   }
 }
 
-async function writeQueue(list, key = QUEUE_KEY) {
-  await AsyncStorage.setItem(key, JSON.stringify(list))
-  listeners[key].forEach((fn) => fn(list))
+// Only the signed-in person's own items (older items have no owner).
+function mine(list) {
+  return list.filter((x) => !x.owner || x.owner === currentOwner)
+}
+
+// Every change to a waiting list goes through here, one at a time, and
+// always starts from what is stored now. Without this, saving a new
+// inspection while the list was being sent could be overwritten by the
+// sender and lost.
+const locks = {}
+function changeQueue(key, change) {
+  const run = (locks[key] || Promise.resolve()).then(async () => {
+    const list = change(await readQueue(key))
+    await AsyncStorage.setItem(key, JSON.stringify(list))
+    const shown = mine(list)
+    listeners[key].forEach((fn) => fn(shown))
+    return list
+  })
+  locks[key] = run.catch(() => {})
+  return run
 }
 
 function watch(key, fn) {
   listeners[key].add(fn)
-  readQueue(key).then(fn)
+  readQueue(key).then((list) => fn(mine(list)))
   return () => listeners[key].delete(fn)
 }
 
@@ -258,45 +284,53 @@ function stampNotes(notes, at) {
   return stamp(notes, at, 'Inspected')
 }
 
-// Keeps an inspection on the phone to send later. `args` are the
-// submitInspection arguments; `label` is shown in the waiting list.
-export async function queueInspection(args, label) {
-  const list = await readQueue()
-  const at = new Date().toISOString()
-  list.push({
+function newItem(label, args, at) {
+  return {
     id: `${at}-${Math.random().toString(36).slice(2, 8)}`,
     savedAt: at,
+    owner: currentOwner,
     label,
-    // inspectedAt: the real time, saved by the database (migration 026).
-    args: { ...args, inspectedAt: at, inspectionNotes: stampNotes(args.inspectionNotes, at) },
+    args,
     error: null
-  })
-  await writeQueue(list)
+  }
+}
+
+// Keeps an inspection on the phone to send later. `args` are the
+// submitInspection arguments; `label` is shown in the waiting list.
+// args.inspectedAt, when given, is the time of the first try (kept, so the
+// sender can tell whether that first try reached the database after all).
+export async function queueInspection(args, label) {
+  const at = args.inspectedAt || new Date().toISOString()
+  await changeQueue(QUEUE_KEY, (list) => [
+    ...list,
+    // inspectedAt: the real time, saved by the database (migration 026).
+    newItem(label, { ...args, inspectedAt: at, inspectionNotes: stampNotes(args.inspectionNotes, at) }, at)
+  ])
 }
 
 const sending = {}
 
-// Sends a waiting list, oldest first, with `send(args)`. Stops at the first
-// one that fails for lack of signal. One the database refuses (e.g. the unit
-// was retired meanwhile) is kept with the reason, so the person sees it and
-// can remove it. Returns how many were sent.
+// Sends a waiting list, oldest first, with `send(args)`. Only the signed-in
+// person's own items are sent. Stops at the first one that fails for lack
+// of signal. One the database refuses (e.g. the unit was retired meanwhile)
+// is kept with the reason, so the person sees it and can remove it.
+// Returns how many were sent.
 async function sendList(key, send) {
   if (sending[key]) return 0
   sending[key] = true
   let sent = 0
   try {
-    let list = await readQueue(key)
-    for (const item of [...list]) {
+    const list = mine(await readQueue(key))
+    for (const item of list) {
       if (item.error) continue
       try {
         await send(item.args)
-        list = list.filter((x) => x.id !== item.id)
+        await changeQueue(key, (now) => now.filter((x) => x.id !== item.id))
         sent += 1
-        await writeQueue(list, key)
       } catch (err) {
         if (isNetworkError(err)) break
-        list = list.map((x) => (x.id === item.id ? { ...x, error: err.message || String(err) } : x))
-        await writeQueue(list, key)
+        const reason = err.message || String(err)
+        await changeQueue(key, (now) => now.map((x) => (x.id === item.id ? { ...x, error: reason } : x)))
       }
     }
   } finally {
@@ -312,7 +346,14 @@ export function sendQueue(send) {
 
 // Removes one waiting inspection (one the database refused).
 export async function removeQueued(id) {
-  await writeQueue((await readQueue()).filter((x) => x.id !== id))
+  await changeQueue(QUEUE_KEY, (list) => list.filter((x) => x.id !== id))
+}
+
+// How many of the signed-in person's items are still waiting to be sent
+// (asked before logging out).
+export async function waitingCount() {
+  const [a, b] = await Promise.all([readQueue(QUEUE_KEY), readQueue(REPAIR_QUEUE_KEY)])
+  return mine(a).filter((x) => !x.error).length + mine(b).filter((x) => !x.error).length
 }
 
 /* --------------------------- Technician updates --------------------------- */
@@ -320,21 +361,20 @@ export async function removeQueued(id) {
 // Keeps a technician's "Working on it" / "Repaired" update on the phone to
 // send later. args: { actionId, status, note }; label is shown in the list.
 export async function queueRepairUpdate(args, label) {
-  const list = await readQueue(REPAIR_QUEUE_KEY)
   const at = new Date().toISOString()
-  list.push({
-    id: `${at}-${Math.random().toString(36).slice(2, 8)}`,
-    savedAt: at,
-    label,
-    args: {
-      ...args,
-      // The real time goes in the note, because the database stamps the
-      // repair with the time it arrives.
-      note: args.status === 'repaired' ? stamp(args.note, at, 'Marked repaired') : args.note
-    },
-    error: null
-  })
-  await writeQueue(list, REPAIR_QUEUE_KEY)
+  await changeQueue(REPAIR_QUEUE_KEY, (list) => [
+    ...list,
+    newItem(
+      label,
+      {
+        ...args,
+        // The real time goes in the note, because the database stamps the
+        // repair with the time it arrives.
+        note: args.status === 'repaired' ? stamp(args.note, at, 'Marked repaired') : args.note
+      },
+      at
+    )
+  ])
 }
 
 export function watchRepairQueue(fn) {
@@ -346,5 +386,27 @@ export function sendRepairQueue(send) {
 }
 
 export async function removeQueuedRepair(id) {
-  await writeQueue((await readQueue(REPAIR_QUEUE_KEY)).filter((x) => x.id !== id), REPAIR_QUEUE_KEY)
+  await changeQueue(REPAIR_QUEUE_KEY, (list) => list.filter((x) => x.id !== id))
+}
+
+/* ------------------------------ Small saved values ------------------------------ */
+
+// Small things the screens show (my leave dates, my Unavailable reason),
+// saved under the dashboard copy's name so signing out deletes them too.
+export async function saveValue(name, value) {
+  try {
+    await AsyncStorage.setItem(`${DASHBOARD_KEY}-${name}`, JSON.stringify(value))
+  } catch {
+    // Not saved: the live value still works.
+  }
+}
+
+// The saved value, or `fallback` when there is none.
+export async function savedValue(name, fallback = null) {
+  try {
+    const raw = await AsyncStorage.getItem(`${DASHBOARD_KEY}-${name}`)
+    return raw ? JSON.parse(raw) : fallback
+  } catch {
+    return fallback
+  }
 }
