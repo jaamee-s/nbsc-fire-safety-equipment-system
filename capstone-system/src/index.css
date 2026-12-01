@@ -736,17 +736,33 @@ textarea {
 }
 
 /* ===== QR labels ===== */
+/* The label is a preview of the printed sticker, so it keeps the sticker's
+   own colours in light and dark mode alike (in dark mode the page text
+   colours are light and disappeared on the white sticker). Dark on white
+   also keeps the QR easy to scan. */
 .qr-label {
+  --sticker-bg: #ffffff;
+  --sticker-ink: #0f2a4a;
+  --sticker-text: #1e293b;
+  --sticker-muted: #475569;
+  --sticker-accent: #c2410c;
+  color-scheme: light;
   display: flex;
   align-items: center;
   gap: 14px;
   border: 1px dashed #94a3b8;
   border-radius: 8px;
   padding: 12px 14px;
-  background: #fff;
+  background: var(--sticker-bg);
+  color: var(--sticker-text);
   width: 300px;
   break-inside: avoid;
   page-break-inside: avoid;
+}
+
+:root[data-theme="dark"] .qr-label {
+  border-color: #475569;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.35);
 }
 
 .qr-label-text {
@@ -757,25 +773,27 @@ textarea {
   font-size: 1.05rem;
   font-weight: 800;
   letter-spacing: 0.5px;
+  color: var(--sticker-ink);
 }
 
 .qr-label-type {
   font-size: 0.82rem;
   font-weight: 600;
-  color: var(--text);
+  color: var(--sticker-text);
   margin-top: 1px;
 }
 
 .qr-label-loc {
   font-size: 0.72rem;
-  color: var(--text-muted);
+  color: var(--sticker-muted);
   margin-top: 5px;
   line-height: 1.3;
 }
 
 .qr-label-foot {
   font-size: 0.62rem;
-  color: var(--text-muted);
+  font-weight: 700;
+  color: var(--sticker-accent);
   margin-top: 6px;
   text-transform: uppercase;
   letter-spacing: 0.4px;
