@@ -28,7 +28,18 @@ import {
 import { CameraView, useCameraPermissions } from 'expo-camera'
 
 import SummaryScreen from './SummaryScreen'
-import { refreshEquipmentCopy, removeQueued, watchQueue } from './lib/offline'
+import {
+  hasSignal,
+  isNetworkMessage,
+  loadDashboardCopy,
+  refreshEquipmentCopy,
+  removeQueued,
+  removeQueuedRepair,
+  saveDashboardCopy,
+  watchQueue,
+  watchRepairQueue,
+  watchSignal
+} from './lib/offline'
 import { NotificationBell, NotificationsScreen, useNotifications } from './Notifications'
 import {
   ACTION_TYPES,
@@ -60,6 +71,7 @@ import {
   relativeTime,
   restoreSession,
   sendWaitingInspections,
+  sendWaitingRepairUpdates,
   setMyAvailability,
   signIn,
   signOut,
@@ -164,8 +176,11 @@ function useAutoRefresh(load, ms = 30000) {
 // The signed-in account's dashboard data. Loaded once here (not per screen)
 // so the dashboard, the notification bell and the notifications screen all
 // show the same, current numbers.
+// Without signal it shows the copy saved on this phone the last time it
+// loaded (offline.js), and `offline` says when that copy was saved.
 function useDashboard(account) {
   const role = account ? account.role : null
+  const accountId = account ? account.id : null
   const [data, setData] = useState(null)
   // The account's own numbers and Available status (migration 009). Stays
   // null before 009 is run; the screens then use the dashboard's numbers.
@@ -177,6 +192,19 @@ function useDashboard(account) {
   const [overview, setOverview] = useState(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState(null)
+  // { savedAt } while showing the saved copy because there is no signal.
+  const [offline, setOffline] = useState(null)
+  // What is on screen now, so a failed refresh knows whether there is
+  // anything to keep showing, and a good one saves complete parts.
+  const shownRef = useRef({})
+
+  const show = useCallback((parts) => {
+    shownRef.current = { ...shownRef.current, ...parts }
+    if (parts.main !== undefined) setData(parts.main)
+    if (parts.stats) setStats(parts.stats)
+    if (parts.assignments) setAssignments(parts.assignments)
+    if (parts.overview) setOverview(parts.overview)
+  }, [])
 
   const load = useCallback(
     async (silent = false) => {
@@ -189,32 +217,96 @@ function useDashboard(account) {
           role === 'inspector' ? getMyInspectionAssignments().catch(() => null) : null,
           role === 'inspector' ? getEquipmentOverview().catch(() => null) : null
         ])
-        setData(main)
-        if (mine) setStats(mine)
-        if (orders) setAssignments(orders)
-        if (totals) setOverview(totals)
-        if (silent) setError(null)
+        show({ main, stats: mine, assignments: orders, overview: totals })
+        shownRef.current.savedAt = new Date().toISOString()
+        setOffline(null)
+        setError(null)
+        saveDashboardCopy(accountId, shownRef.current)
       } catch (err) {
-        if (!silent) setError(err.message)
+        if (!isNetworkMessage(err.message)) {
+          if (!silent) setError(err.message)
+        } else {
+          // No signal: keep showing what is on screen, or the saved copy.
+          let savedAt = shownRef.current.savedAt || null
+          if (!shownRef.current.main) {
+            const copy = await loadDashboardCopy(accountId)
+            if (copy && copy.main) {
+              show(copy)
+              savedAt = copy.savedAt
+              shownRef.current.savedAt = copy.savedAt
+            }
+          }
+          if (shownRef.current.main) {
+            setOffline({ savedAt })
+            setError(null)
+          } else if (!silent) {
+            setError(
+              'No connection, and your tasks are not saved on this phone yet. Open the app once where there is signal; after that they stay on the phone.'
+            )
+          }
+        }
       }
       setLoading(false)
     },
-    [role]
+    [role, accountId, show]
   )
 
   useEffect(() => {
+    shownRef.current = {}
     setData(null)
     setStats(null)
     setAssignments(null)
     setOverview(null)
     setError(null)
-    if (role) {
-      setLoading(true)
-      load()
+    setOffline(null)
+    if (!role) return
+    setLoading(true)
+    let active = true
+    // Show the saved copy at once (no waiting on a slow signal), then load.
+    loadDashboardCopy(accountId).then((copy) => {
+      if (active && copy && copy.main && !shownRef.current.main) {
+        show(copy)
+        shownRef.current.savedAt = copy.savedAt
+      }
+      if (active) load()
+    })
+    return () => {
+      active = false
     }
-  }, [role, load])
+  }, [role, accountId, load, show])
 
   useAutoRefresh(load)
+
+  // While showing the saved copy, check for signal every few seconds and
+  // load the real dashboard as soon as it is back (new job orders appear
+  // right away instead of after the next 30-second refresh).
+  useEffect(() => {
+    if (!offline) return
+    const id = setInterval(() => {
+      hasSignal().then((ok) => {
+        if (ok) load(true)
+      })
+    }, 5000)
+    return () => clearInterval(id)
+  }, [offline, load])
+
+  // Technician updates waiting on this phone show as already done, marked
+  // "waiting to send", so the job list matches what the technician did.
+  const [waitingRepairs, setWaitingRepairs] = useState([])
+  useEffect(() => (role === 'technician' ? watchRepairQueue(setWaitingRepairs) : undefined), [role])
+  const shownData = useMemo(() => {
+    if (!data || !data.assigned || waitingRepairs.length === 0) return data
+    const latest = {}
+    waitingRepairs.forEach((w) => {
+      if (!w.error) latest[w.args.actionId] = w.args.status
+    })
+    return {
+      ...data,
+      assigned: data.assigned.map((j) =>
+        latest[j.id] ? { ...j, repair_status: latest[j.id], _waiting: true } : j
+      )
+    }
+  }, [data, waitingRepairs])
 
   // Saves the new status, then shows it.
   const setAvailable = useCallback(async (available, reason) => {
@@ -222,7 +314,17 @@ function useDashboard(account) {
     setStats((prev) => (prev ? { ...prev, is_available: saved !== false } : prev))
   }, [])
 
-  return { data, stats, assignments, overview, loading, error, reload: load, setAvailable }
+  return {
+    data: shownData,
+    stats,
+    assignments,
+    overview,
+    loading,
+    error,
+    offline,
+    reload: load,
+    setAvailable
+  }
 }
 
 export default function App() {
@@ -255,20 +357,27 @@ function RootApp() {
   const [history, setHistory] = useState([])
 
   const dashboard = useDashboard(account)
-  // Offline mode (lib/offline.js), inspectors only: a fresh copy of the
-  // equipment list on the phone, and waiting inspections sent by themselves.
-  const isInspector = !!account && account.role === 'inspector'
+  // Offline mode (lib/offline.js). Inspectors: a fresh copy of the equipment
+  // list on the phone, and waiting inspections sent by themselves.
+  // Technicians: waiting "Working on it" / "Repaired" updates sent by themselves.
+  const role = account ? account.role : null
   const reloadDashboard = dashboard.reload
   const offlineTick = useCallback(async () => {
-    if (!isInspector) return
+    if (role === 'technician') {
+      if ((await sendWaitingRepairUpdates()) > 0) reloadDashboard(true)
+      return
+    }
+    if (role !== 'inspector') return
     const sent = await sendWaitingInspections()
     if (sent > 0) reloadDashboard(true)
     refreshEquipmentCopy()
-  }, [isInspector, reloadDashboard])
+  }, [role, reloadDashboard])
   useEffect(() => {
     offlineTick()
   }, [offlineTick])
   useAutoRefresh(offlineTick)
+  const offlineTickRef = useRef(offlineTick)
+  offlineTickRef.current = offlineTick
   // The inspector's job orders feed the Notifications "To do" list too.
   const notifData = useMemo(
     () => (dashboard.data ? { ...dashboard.data, assignments: dashboard.assignments || [] } : null),
@@ -308,11 +417,24 @@ function RootApp() {
     if (!accountId) return
     let active = true
 
-    registerForPush().then((token) => {
-      if (active) pushTokenRef.current = token
-    })
-    getMyNotifications().then((rows) => {
-      if (active) setHistory(rows)
+    function catchUp() {
+      if (!pushTokenRef.current) {
+        registerForPush().then((token) => {
+          if (active && token) pushTokenRef.current = token
+        })
+      }
+      getMyNotifications().then((rows) => {
+        if (active && rows) setHistory(rows)
+      })
+    }
+    catchUp()
+    // Opened without signal: do it again when the signal is back, and send
+    // what is waiting on the phone right away.
+    const stopWatching = watchSignal((online) => {
+      if (!online || !active) return
+      catchUp()
+      offlineTickRef.current()
+      reloadRef.current(true)
     })
 
     const unsubscribe = subscribeToMyNotifications(accountId, (row) => {
@@ -327,6 +449,7 @@ function RootApp() {
 
     return () => {
       active = false
+      stopWatching()
       unsubscribe()
     }
   }, [accountId])
@@ -342,8 +465,8 @@ function RootApp() {
       if (id && handledTapRef.current === id) return
       handledTapRef.current = id
       reloadRef.current(true)
-      const rows = await getMyNotifications()
-      setHistory(rows)
+      const rows = (await getMyNotifications()) || []
+      if (rows.length) setHistory(rows)
       const row = rows.find((r) => r.id === data.notification_id) || {
         id: data.notification_id,
         title,
@@ -452,13 +575,22 @@ function RootApp() {
     }
     if (account && account.role === 'technician' && row.action_id) {
       // From the phone's tray the dashboard may not be loaded yet.
-      const assigned = fresh
-        ? ((await getTechnicianDashboard().catch(() => null)) || {}).assigned || []
-        : (dashboard.data && dashboard.data.assigned) || []
+      const latest = fresh ? await getTechnicianDashboard().catch(() => null) : null
+      const assigned = (latest || dashboard.data || {}).assigned || []
       const j = assigned.find((x) => x.id === row.action_id)
       if (j) {
         setJob(j)
         goToScreen('techJob')
+        return
+      }
+      // A job order given after the copy on this phone was saved can only
+      // be loaded with signal.
+      if (!(await hasSignal())) {
+        Alert.alert(
+          'No signal',
+          `${row.title || 'This job order'} arrived, but its details need signal to load. It appears in My jobs by itself as soon as the signal is back.`
+        )
+        goHome()
         return
       }
     }
@@ -905,6 +1037,85 @@ function ErrorCard({ error }) {
   )
 }
 
+// No signal: the dashboard below is the copy saved on this phone.
+function OfflineBanner({ offline, role, onRetry }) {
+  const [trying, setTrying] = useState(false)
+  if (!offline) return null
+
+  async function retry() {
+    setTrying(true)
+    await onRetry()
+    setTrying(false)
+  }
+
+  return (
+    <View style={[s.card, s.offlineCard]}>
+      <View style={s.offlineHead}>
+        <Ionicons name="cloud-offline-outline" size={20} color={C.amber} />
+        <Text style={s.offlineTitle}>Offline · showing your saved tasks</Text>
+      </View>
+      <Text style={s.availHint}>
+        Last updated {offline.savedAt ? `${relativeTime(offline.savedAt)} (${formatDateTime(offline.savedAt)})` : 'earlier'}.
+        {role === 'technician'
+          ? ' You can still mark jobs Working on it or Repaired; they are sent by themselves when the signal is back.'
+          : ' You can still scan and inspect; inspections are sent by themselves when the signal is back.'}
+      </Text>
+      <Pressable onPress={retry} disabled={trying} hitSlop={8}>
+        <Text style={s.availLink}>{trying ? 'Checking...' : 'Try again now'}</Text>
+      </Pressable>
+    </View>
+  )
+}
+
+// Technician updates saved on this phone while offline.
+function WaitingRepairsCard({ onSent }) {
+  const [list, setList] = useState([])
+  const [sending, setSending] = useState(false)
+  useEffect(() => watchRepairQueue(setList), [])
+  if (list.length === 0) return null
+
+  const waiting = list.filter((x) => !x.error)
+  const refused = list.filter((x) => x.error)
+
+  async function sendNow() {
+    setSending(true)
+    const sent = await sendWaitingRepairUpdates()
+    setSending(false)
+    if (sent > 0) onSent()
+  }
+
+  return (
+    <View style={[s.card, s.waitCard]}>
+      {waiting.length > 0 ? (
+        <>
+          <Text style={s.waitTitle}>
+            {waiting.length} update{waiting.length === 1 ? '' : 's'} saved on this phone
+          </Text>
+          <Text style={s.availHint}>Waiting for signal. They are sent by themselves; nothing is lost.</Text>
+          {waiting.map((x) => (
+            <Text key={x.id} style={s.waitItem}>
+              • {x.label} · {formatDateTime(x.savedAt)}
+            </Text>
+          ))}
+          <Pressable style={[s.btn, s.btnPrimary, { marginTop: 10 }]} onPress={sendNow} disabled={sending}>
+            <Text style={s.btnPrimaryText}>{sending ? 'Sending...' : 'Send now'}</Text>
+          </Pressable>
+        </>
+      ) : null}
+      {refused.map((x) => (
+        <View key={x.id} style={[s.banner, s.bannerRed]}>
+          <Text style={s.bannerRedText}>
+            Not accepted: {x.label} ({formatDateTime(x.savedAt)}). {x.error}
+          </Text>
+          <Pressable onPress={() => removeQueuedRepair(x.id)} hitSlop={8}>
+            <Text style={[s.availLink, { color: C.red }]}>Remove from this phone</Text>
+          </Pressable>
+        </View>
+      ))}
+    </View>
+  )
+}
+
 /* ------------------------------------------------------------------ */
 /* Inspector dashboard                                                 */
 /* ------------------------------------------------------------------ */
@@ -1036,6 +1247,8 @@ function HomeScreen({ account, dashboard, onOpenEquipment }) {
             : null
         }
       />
+
+      <OfflineBanner offline={dashboard.offline} role="inspector" onRetry={() => reload()} />
 
       <ErrorCard error={error || openError} />
 
@@ -1846,7 +2059,7 @@ function TechnicianHome({ account, dashboard, onOpenJob }) {
         setStartError(null)
         setStarting(true)
         try {
-          await updateRepairStatus(job.id, 'working')
+          await updateRepairStatus(job.id, 'working', null, job.equipment_code)
           await reload(true)
         } catch (err) {
           setStartError(err.message)
@@ -1872,7 +2085,11 @@ function TechnicianHome({ account, dashboard, onOpenJob }) {
         }
       />
 
+      <OfflineBanner offline={dashboard.offline} role="technician" onRetry={() => reload()} />
+
       <ErrorCard error={error || startError} />
+
+      <WaitingRepairsCard onSent={() => reload(true)} />
 
       {loading && !data ? (
         <View style={[s.card, s.centerPad]}>
@@ -1981,6 +2198,7 @@ function TechnicianHome({ account, dashboard, onOpenJob }) {
                     <Text style={s.listWhen}>
                       {REPAIR_STATUS_LABELS[j.repair_status] || j.repair_status}
                     </Text>
+                    {j._waiting ? <Text style={[s.listWhen, { color: C.amber }]}>Waiting to send</Text> : null}
                   </View>
                 </Pressable>
               ))
@@ -2008,7 +2226,13 @@ function TechnicianJob({ job, onBack, onUpdated }) {
     setError(null)
     setSaving(true)
     try {
-      await updateRepairStatus(job.id, status, note)
+      const result = await updateRepairStatus(job.id, status, note, job.equipment_code)
+      if (result.queued) {
+        Alert.alert(
+          'Saved on this phone',
+          'There is no signal right now. This update is sent to the GSO by itself when the signal is back.'
+        )
+      }
       onUpdated()
     } catch (err) {
       setError(err.message)
@@ -2050,7 +2274,15 @@ function TechnicianJob({ job, onBack, onUpdated }) {
         {job.job_order_remarks ? <Row label="GSO notes" value={job.job_order_remarks} /> : null}
         {job.decided_at ? <Row label="Job order" value={relativeTime(job.decided_at)} /> : null}
 
-        {repaired && (
+        {job._waiting && (
+          <View style={[s.banner, { backgroundColor: C.amberBg }]}>
+            <Text style={{ color: C.amber, fontWeight: '600' }}>
+              Saved on this phone, waiting for signal. It is sent to the GSO by itself.
+            </Text>
+          </View>
+        )}
+
+        {repaired && !job._waiting && (
           <View style={[s.banner, s.bannerGreen]}>
             <Text style={s.bannerGreenText}>
               Marked as repaired. This job has been completed automatically.
@@ -2113,6 +2345,10 @@ function ScanScreen({ onFound, onCancel, onManual }) {
   const insets = useSafeAreaInsets()
   const { height: windowHeight } = useWindowDimensions()
   const [footerHeight, setFooterHeight] = useState(0)
+  // The real height this screen gets: the window minus the phone's status
+  // bar and navigation bar (the SafeAreaView around every screen already
+  // keeps clear of those). Measured below with onLayout.
+  const [wrapHeight, setWrapHeight] = useState(0)
   const [permission, requestPermission] = useCameraPermissions()
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState(null)
@@ -2134,8 +2370,11 @@ function ScanScreen({ onFound, onCancel, onManual }) {
   // Before the footer has measured itself, estimate; once it reports its
   // real height via onLayout below, this becomes exact. Either way it's a
   // real number, not a flex percentage — that's what fixes the sizing bug.
+  // Sizing from the whole window pushed Cancel under the navigation bar
+  // on phones with on-screen buttons, so it uses the measured space.
+  const available = wrapHeight > 0 ? wrapHeight : windowHeight - insets.top - insets.bottom
   const cameraAreaHeight =
-    footerHeight > 0 ? windowHeight - footerHeight : Math.round(windowHeight * 0.72)
+    footerHeight > 0 ? Math.max(available - footerHeight, 200) : Math.round(available * 0.72)
 
   // The camera fires this repeatedly while a code is in frame, so `busy`
   // guards against firing a dozen lookups for one sticker.
@@ -2211,7 +2450,7 @@ function ScanScreen({ onFound, onCancel, onManual }) {
   }
 
   return (
-    <View style={s.scanWrap}>
+    <View style={s.scanWrap} onLayout={(e) => setWrapHeight(e.nativeEvent.layout.height)}>
       <View style={[s.cameraArea, { height: cameraAreaHeight }]}>
         <CameraView
           style={{ width: '100%', height: cameraAreaHeight }}
@@ -2253,7 +2492,7 @@ function ScanScreen({ onFound, onCancel, onManual }) {
       </View>
 
       <View
-        style={[s.scanFooter, { paddingBottom: insets.bottom + 18 }]}
+        style={s.scanFooter}
         onLayout={(e) => setFooterHeight(e.nativeEvent.layout.height)}
       >
         {error && <Text style={s.scanError}>{error}</Text>}
@@ -2941,6 +3180,9 @@ const s = StyleSheet.create({
   availHint: { fontSize: 12, color: C.muted, marginTop: 2 },
   availLink: { fontSize: 13, color: C.blue, fontWeight: '700', marginTop: 6 },
   waitCard: { borderColor: '#F3D896', backgroundColor: C.amberBg },
+  offlineCard: { borderColor: '#F3D896', backgroundColor: C.amberBg },
+  offlineHead: { flexDirection: 'row', alignItems: 'center', gap: 8 },
+  offlineTitle: { flex: 1, fontSize: 15, fontWeight: '800', color: C.amber },
   waitTitle: { fontSize: 16, fontWeight: '800', color: C.amber },
   waitItem: { fontSize: 13, color: C.text, marginTop: 4 },
   reasonBox: { marginTop: 14, paddingTop: 12, borderTopWidth: 1, borderTopColor: C.border, gap: 10 },
